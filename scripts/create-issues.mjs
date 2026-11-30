@@ -3,7 +3,8 @@
  * Bootstraps GitHub labels, milestones and issues from scripts/issues.json.
  * Idempotent: skips issues whose title already exists.
  *
- * Usage:  node scripts/create-issues.mjs [--dry-run]
+ * Usage:  node scripts/create-issues.mjs [--dry-run]   create labels, milestones, issues
+ *         node scripts/create-issues.mjs --assign      assign owners (after invites accepted)
  * Needs:  gh CLI authenticated with access to REPO.
  */
 import { execFileSync } from "node:child_process";
@@ -11,6 +12,7 @@ import { readFileSync } from "node:fs";
 
 const REPO = process.env.REPO ?? "srimanh/agentgate";
 const DRY = process.argv.includes("--dry-run");
+const ASSIGN_ONLY = process.argv.includes("--assign");
 const issues = JSON.parse(readFileSync(new URL("./issues.json", import.meta.url), "utf8"));
 
 const gh = (...args) =>
@@ -50,6 +52,34 @@ const MILESTONES = {
     "Full demo runs end to end 3 times; backup video recorded",
   ],
 };
+
+if (ASSIGN_ONLY) {
+  const list = JSON.parse(
+    gh(
+      "issue",
+      "list",
+      "--repo",
+      REPO,
+      "--state",
+      "all",
+      "--limit",
+      "500",
+      "--json",
+      "number,title,assignees",
+    ),
+  );
+  for (const i of issues) {
+    const found = list.find((x) => x.title.startsWith(`[${i.id}]`));
+    if (!found || found.assignees.length) continue;
+    try {
+      gh("issue", "edit", String(found.number), "--repo", REPO, "--add-assignee", i.owner);
+      console.log(`✓ assigned ${i.id} → ${i.owner}`);
+    } catch {
+      console.log(`• ${i.id}: ${i.owner} has not accepted the invite yet`);
+    }
+  }
+  process.exit(0);
+}
 
 for (const [name, [color, description]] of Object.entries(LABELS))
   gh(
