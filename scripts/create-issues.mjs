@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+/**
+ * Bootstraps GitHub labels, milestones and issues from scripts/issues.json.
+ * Idempotent: skips issues whose title already exists.
+ *
+ * Usage:  node scripts/create-issues.mjs [--dry-run]
+ * Needs:  gh CLI authenticated with access to REPO.
+ */
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+const REPO = process.env.REPO ?? "srimanh/agentgate";
+const DRY = process.argv.includes("--dry-run");
+const issues = JSON.parse(readFileSync(new URL("./issues.json", import.meta.url), "utf8"));
+
+const gh = (...args) =>
+  DRY
+    ? (console.log("gh", args.join(" ").slice(0, 140)), "")
+    : execFileSync("gh", args, { encoding: "utf8" });
+
+const LABELS = {
+  P0: ["b60205", "Must have for the demo"],
+  P1: ["fbca04", "Should have"],
+  P2: ["c5def5", "Nice to have"],
+  "area: engine": ["5319e7", "Rules engine"],
+  "area: cli": ["0e8a16", "npm package CLI and hook"],
+  "area: api": ["1d76db", "Server API"],
+  "area: slack": ["4a154b", "Slack app"],
+  "area: dashboard": ["0052cc", "Dashboard UI"],
+  "area: demo": ["e99695", "Showcase demo"],
+  "area: setup": ["bfdadc", "Infrastructure and setup"],
+  "area: security": ["d93f0b", "Security-sensitive"],
+  "type: story": ["ededed", "User story"],
+  "type: bug": ["d73a4a", "Bug"],
+};
+const MILESTONES = {
+  1: [
+    "Day 1 – Core rules in Claude Code",
+    "2026-12-01",
+    "DROP TABLE blocked inside a real Claude Code session",
+  ],
+  2: [
+    "Day 2 – Approvals and live dashboard",
+    "2026-12-02",
+    "Risky action → Slack approve → runs; events live on dashboard",
+  ],
+  3: [
+    "Day 3 – Demo ready (freeze 6 PM)",
+    "2026-12-03",
+    "Full demo runs end to end 3 times; backup video recorded",
+  ],
+};
+
+for (const [name, [color, description]] of Object.entries(LABELS))
+  gh(
+    "label",
+    "create",
+    name,
+    "--repo",
+    REPO,
+    "--color",
+    color,
+    "--description",
+    description,
+    "--force",
+  );
+
+const existingMs = DRY
+  ? []
+  : JSON.parse(gh("api", `repos/${REPO}/milestones?state=all`)).map((m) => m.title);
+for (const [title, due, description] of Object.values(MILESTONES))
+  if (!existingMs.includes(title))
+    gh(
+      "api",
+      `repos/${REPO}/milestones`,
+      "-f",
+      `title=${title}`,
+      "-f",
+      `due_on=${due}T18:00:00Z`,
+      "-f",
+      `description=${description}`,
+    );
+
+const existing = DRY
+  ? []
+  : JSON.parse(
+      gh("issue", "list", "--repo", REPO, "--state", "all", "--limit", "500", "--json", "title"),
+    ).map((i) => i.title);
+
+const body = (i) =>
+  [
+    `## User story`,
+    i.story,
+    ``,
+    `## Acceptance criteria`,
+    ...i.ac.map((a) => `- [ ] ${a}`),
+    ``,
+    `## Files`,
+    ...(i.files.length ? i.files.map((f) => `- \`${f}\``) : ["- _n/a_"]),
+    ``,
+    `## Depends on`,
+    i.deps.length ? i.deps.map((d) => `\`${d}\``).join(", ") : "_none_",
+    ``,
+    `## Definition of done`,
+    `- [ ] Acceptance criteria met`,
+    `- [ ] Tests added or updated; \`npm run ci\` green`,
+    `- [ ] PR references this issue (\`Closes #…\`) and is reviewed`,
+    ``,
+    `<sub>Story \`${i.id}\` · full context in [\`docs/user-stories.md\`](../blob/main/docs/user-stories.md)</sub>`,
+  ].join("\n");
+
+for (const i of issues) {
+  const title = `[${i.id}] ${i.title}`;
+  if (existing.includes(title)) {
+    console.log(`• skip ${i.id} (exists)`);
+    continue;
+  }
+  gh(
+    "issue",
+    "create",
+    "--repo",
+    REPO,
+    "--title",
+    title,
+    "--body",
+    body(i),
+    "--assignee",
+    i.owner,
+    "--milestone",
+    MILESTONES[i.ms][0],
+    "--label",
+    ["type: story", ...i.labels].join(","),
+  );
+  console.log(`✓ ${i.id}`);
+}
