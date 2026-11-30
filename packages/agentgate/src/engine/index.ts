@@ -1,0 +1,49 @@
+/**
+ * Decision engine: the single entry point for every check.
+ *
+ * Decision order is fixed and documented in docs/adr/0001:
+ *   1. any BLOCK rule wins
+ *   2. writes to a production target -> ASK
+ *   3. otherwise ALLOW
+ * The engine is pure: no IO, no network, no LLM.
+ */
+import type { Action, Decision, Policy } from "../types.js";
+import { ALLOW } from "../types.js";
+import { checkSql, isWriteSql } from "./sql.js";
+import { checkShell } from "./shell.js";
+import { checkSecrets } from "./secrets.js";
+import { checkBudget } from "./budget.js";
+
+/**
+ * The brain. Deterministic: rules decide, AI only explains (later).
+ * Order: block rules first, then production approval, then allow.
+ */
+export function decide(a: Action, policy: Policy, budgetStore?: Map<string, number>): Decision {
+  const checks: (Decision | null)[] = [];
+  if (a.tool === "sql") checks.push(checkSql(a.input, policy));
+  if (a.tool === "shell") {
+    checks.push(checkShell(a.input, policy));
+    checks.push(checkSecrets(a.input, policy));
+    // psql -c "..." etc.: also run SQL rules on embedded SQL.
+    const m = a.input.match(/(?:-c|--command)\s+["']([^"']+)["']/);
+    if (m) checks.push(checkSql(m[1], policy));
+  }
+  if (a.tool === "http") checks.push(checkSecrets(a.input, policy));
+  checks.push(checkBudget(a, policy, budgetStore));
+
+  const hit = checks.find((d) => d && d.decision === "block");
+  if (hit) return hit;
+
+  // ENG-5: production writes need a human.
+  if (a.target && policy.production_targets.includes(a.target)) {
+    const write = a.tool === "sql" ? isWriteSql(a.input) : a.tool !== "file";
+    if (write)
+      return {
+        decision: "ask",
+        rule: "prod.approval",
+        reason: `Write to production target "${a.target}"`,
+        risk: "medium",
+      };
+  }
+  return ALLOW;
+}

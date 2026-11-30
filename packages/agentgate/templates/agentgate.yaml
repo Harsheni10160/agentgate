@@ -1,0 +1,29 @@
+# AgentGate rules. Edit and commit; changes go through PR review.
+version: 1
+project: my-project
+
+# Targets marked production need human approval for any write.
+production_targets:
+  - prod-db
+
+approval:
+  timeout_seconds: 120 # no answer = deny
+
+rules:
+  sql:
+    block_drop: true # DROP TABLE / DROP DATABASE
+    block_truncate: true
+    block_delete_without_where: true
+    block_update_without_where: true
+  shell:
+    block:
+      - "rm -rf"
+      - "git push --force"
+      - "git push -f"
+      - "terraform destroy"
+      - "git reset --hard"
+  secrets:
+    sensitive_files: [".env", "id_rsa", ".aws/credentials", ".npmrc"]
+    allowed_domains: ["github.com", "registry.npmjs.org", "api.anthropic.com"]
+  budget:
+    max_repeats: 20 # same action this many times = stop session
