@@ -1,0 +1,59 @@
+{
+  "name": "agentgate",
+  "version": "0.1.0",
+  "description": "Runtime firewall for AI coding agents. Block destructive actions before they run.",
+  "type": "module",
+  "bin": {
+    "agentgate": "dist/cli/index.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "templates",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
+  },
+  "dependencies": {
+    "node-sql-parser": "^5.3.0",
+    "shell-quote": "^1.8.1",
+    "yaml": "^2.5.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^22.0.0",
+    "@types/shell-quote": "^1.7.5",
+    "@vitest/coverage-v8": "^2.1.9",
+    "eslint": "^9.39.5",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^2.1.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ai",
+    "agents",
+    "security",
+    "claude-code",
+    "mcp",
+    "firewall",
+    "llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/srimanh/agentgate.git",
+    "directory": "packages/agentgate"
+  },
+  "homepage": "https://github.com/srimanh/agentgate#readme",
+  "bugs": "https://github.com/srimanh/agentgate/issues",
+  "engines": {
+    "node": ">=20"
+  }
+}
