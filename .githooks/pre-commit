@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+# Fast local gate. Enable once: git config core.hooksPath .githooks
+npm run format:check --silent && npm run lint --silent && npm run typecheck --silent
