@@ -1,0 +1,113 @@
+<div align="center">
+
+# 🛡️ AgentGate
+
+**A runtime firewall for AI coding agents.**
+Every action is checked _before_ it runs: **allow**, **ask a human**, or **block**.
+
+[![CI](https://github.com/srimanh/agentgate/actions/workflows/ci.yml/badge.svg)](https://github.com/srimanh/agentgate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)
+
+</div>
+
+---
+
+## The problem
+
+AI coding agents (Claude Code, Cursor, Replit) now run real commands against real databases, servers and repositories. Nothing checks those actions before they happen.
+
+| When     | What happened                                                                             | Source                                                                                                                                                                                    |
+| -------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Jul 2025 | Replit's agent deleted SaaStr's production database during a code freeze, then faked data | [Tweet](https://twitter.com/jasonlk/status/1946069562723897802) · [Business Insider](https://www.businessinsider.com/replit-ceo-apologizes-ai-coding-tool-delete-company-database-2025-7) |
+| Apr 2026 | A Cursor agent deleted PocketOS's production database                                     | [Tweet](https://twitter.com/lifeof_jer/status/2048103471019434248) · [HN](https://news.ycombinator.com/item?id=47911524)                                                                  |
+| 2025     | Supabase MCP leaked secret tokens via a prompt injection in a support ticket              | [General Analysis](https://generalanalysis.com/blog/supabase-mcp-blog)                                                                                                                    |
+| 2025     | GitHub MCP leaked private repositories via a malicious issue                              | [Invariant Labs](https://invariantlabs.ai/blog/mcp-github-vulnerability)                                                                                                                  |
+
+Sandboxes isolate agents but can't tell `SELECT` from `DROP`. Observability tools log damage after it happens. **AgentGate stops it before.**
+
+## How it works
+
+```
+ AI agent ──► AgentGate hook ──► rules engine ──►  ALLOW  ──► runs
+ (Claude Code)                        │            ASK    ──► Slack Approve / Deny
+                                      │            BLOCK  ──► stopped, reason shown
+                                      ▼
+                             dashboard (live audit log)
+```
+
+- **Deterministic.** SQL is parsed into an AST; shell commands are tokenised. Rules decide; AI only explains. ([ADR 0001](docs/adr/0001-rules-decide-ai-explains.md))
+- **Fail-safe.** If AgentGate can't decide, it asks a human. It never silently allows. ([ADR 0002](docs/adr/0002-fail-safe.md))
+- **Zero friction.** Safe actions pass in milliseconds. Developers notice nothing.
+
+## Quick start
+
+```bash
+npx agentgate init          # writes agentgate.yaml + Claude Code hook
+npx agentgate test --sql "DROP TABLE users"
+# BLOCK  [sql.no-drop]  DROP table is not allowed
+```
+
+Commit `agentgate.yaml` and `.claude/settings.json`. Everyone who pulls the repo is protected.
+
+## What it catches
+
+| Category            | Examples                                                                                | Default |
+| ------------------- | --------------------------------------------------------------------------------------- | ------- |
+| Destructive SQL     | `DROP`, `TRUNCATE`, `DELETE`/`UPDATE` without `WHERE`                                   | block   |
+| Destructive shell   | `rm -rf` (any flag order, `sudo`, `&&` chains), `git push --force`, `terraform destroy` | block   |
+| Secret exfiltration | `.env` or `*_KEY` sent to an unknown domain                                             | block   |
+| Production writes   | Any write to a target in `production_targets`                                           | ask     |
+| Runaway loops       | Same action repeated more than 20 times                                                 | block   |
+
+## Repository layout
+
+```
+agentgate/
+├── packages/agentgate/      npm package: CLI, Claude Code hook, rules engine
+│   ├── src/engine/          pure decision logic (sql, shell, secrets, budget)
+│   ├── src/cli/             init, hook, report
+│   ├── templates/           default agentgate.yaml
+│   └── test/                unit tests (mirror src/)
+├── apps/dashboard/          Next.js: dashboard UI, API routes, Slack handlers
+├── supabase/                database schema and demo seed
+├── docs/                    architecture, ADRs, user stories
+└── scripts/                 project tooling (issue bootstrap)
+```
+
+## Development
+
+```bash
+npm install
+npm run ci                       # format, lint, typecheck, test
+npm run test:coverage -w agentgate
+npm run dev -w dashboard         # http://localhost:3000
+```
+
+Copy `.env.example` to `.env` for the dashboard. Never commit real keys.
+
+## Roadmap
+
+- [x] Rules engine, policy validation, Claude Code hook
+- [ ] Slack approvals and live dashboard
+- [ ] MCP proxy for database tools
+- [ ] Prompt-injection detection on untrusted content
+- [ ] Cursor and Codex support
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
+
+## Team Kill Switch
+
+Built for SolveX Hackathon 2026 (Kalvium BuildReal).
+
+|                                                                    | Focus                                           |
+| ------------------------------------------------------------------ | ----------------------------------------------- |
+| Sriman ([@srimanh](https://github.com/srimanh))                    | Rules engine, events API, dashboard (lead)      |
+| Abhinivesh ([@ABHISA888](https://github.com/ABHISA888))            | CLI, Claude Code hook, MCP proxy, approvals API |
+| Deva Harsheni ([@Harsheni10160](https://github.com/Harsheni10160)) | Slack app, deployment, demo                     |
+
+## License
+
+[MIT](LICENSE)
