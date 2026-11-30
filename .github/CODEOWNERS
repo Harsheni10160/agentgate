@@ -1,0 +1,6 @@
+# Default reviewer
+*                              @srimanh
+# Area owners also review their areas
+/packages/agentgate/src/cli/   @srimanh @ABHISA888
+/apps/dashboard/lib/slack.ts   @srimanh @Harsheni10160
+/apps/dashboard/app/api/slack/ @srimanh @Harsheni10160

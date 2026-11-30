@@ -1,0 +1,21 @@
+name: User story
+description: A unit of work. One story = one PR.
+labels: ["type: story"]
+body:
+  - type: input
+    id: id
+    attributes: { label: Story ID, placeholder: "ENG-11" }
+    validations: { required: true }
+  - type: textarea
+    id: story
+    attributes:
+      label: Story
+      value: "As a <persona>, I want <goal> so that <reason>."
+    validations: { required: true }
+  - type: textarea
+    id: done
+    attributes: { label: Acceptance criteria, value: "- [ ] " }
+    validations: { required: true }
+  - type: textarea
+    id: notes
+    attributes: { label: Technical notes }

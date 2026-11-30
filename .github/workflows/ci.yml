@@ -1,0 +1,33 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Format, lint, typecheck, test
+        run: npm run ci
+      - name: Coverage gate (engine)
+        run: npm run test:coverage -w agentgate
+      - name: Build npm package
+        run: npm run build -w agentgate
+      - name: Smoke test CLI
+        run: |
+          node packages/agentgate/dist/cli/index.js test --sql "DROP TABLE users" | grep -q BLOCK
+          node packages/agentgate/dist/cli/index.js test "ls -la" | grep -q ALLOW
+      - name: Build dashboard
+        run: npm run build -w dashboard

@@ -1,0 +1,22 @@
+name: Bug report
+description: Something AgentGate allowed, blocked, or did wrongly
+labels: ["type: bug"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened? }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduce
+      description: The exact command or SQL, and the output of `npx agentgate test "..."`
+      render: shell
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: Expected decision (allow / ask / block) and why }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: AgentGate version }
