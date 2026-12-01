@@ -101,7 +101,6 @@ Copy `.env.example` to `.env` for the dashboard. Never commit real keys.
 
 Start with [docs/README.md](docs/README.md). Requirements live in the [PRD](docs/product/PRD.md); current work is in the [task tracker](docs/project/TASKS.md).
 
-
 ## Deploy
 
 The AgentGate dashboard is deployed on Vercel.
