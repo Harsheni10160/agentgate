@@ -2,6 +2,8 @@ import type { EventRow } from "./events";
 
 const SLACK_API_URL = "https://slack.com/api/chat.postMessage";
 
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 interface SlackResponse {
   ok: boolean;
   ts?: string;
@@ -20,8 +22,13 @@ export async function sendApproval(
       return { ok: false, error: "Missing Slack environment variables" };
     }
 
-    const command = event.input.slice(0, 500);
-    const target = event.target ?? "—";
+    const command = esc(Array.from(event.input).slice(0, 500).join("")).replace(
+      /```/g,
+      "`\u200b``",
+    );
+    const user = esc(event.user);
+    const target = esc(event.target ?? "—");
+    const rule = esc(event.rule);
 
     const payload = {
       channel,
@@ -37,11 +44,11 @@ export async function sendApproval(
         {
           type: "section",
           fields: [
-            { type: "mrkdwn", text: `*User*\n${event.user}` },
+            { type: "mrkdwn", text: `*User*\n${user}` },
             { type: "mrkdwn", text: `*Tool*\n${event.tool}` },
             { type: "mrkdwn", text: `*Target*\n${target}` },
             { type: "mrkdwn", text: `*Risk*\n${event.risk}` },
-            { type: "mrkdwn", text: `*Rule*\n${event.rule}` },
+            { type: "mrkdwn", text: `*Rule*\n${rule}` },
           ],
         },
         {

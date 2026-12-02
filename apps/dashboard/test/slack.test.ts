@@ -90,6 +90,57 @@ describe("sendApproval", () => {
     expect(command).not.toContain("a".repeat(501));
   });
 
+  it("escapes mrkdwn and neutralizes triple backticks in user-controlled fields", async () => {
+    vi.stubEnv("SLACK_BOT_TOKEN", "test-token");
+    vi.stubEnv("SLACK_CHANNEL_ID", "test-channel");
+
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ts: "123.456" }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const result = await sendApproval(
+      {
+        ...event,
+        user: "Deva & <@U123>",
+        target: "prod-db <!here> & >",
+        rule: "sql.<rule> & >",
+        input: "SELECT 1 ```\n<!channel> & <evil>\n```",
+      },
+      approvalId,
+    );
+
+    expect(result).toEqual({ ok: true, ts: "123.456" });
+
+    const rawBody = mockFetch.mock.calls[0][1].body as string;
+    expect(rawBody).not.toContain("<!channel>");
+    expect(rawBody).not.toContain("<!here>");
+    expect(rawBody).not.toContain("<@U123>");
+
+    const payload = JSON.parse(rawBody);
+    expect(payload.text).toBe(
+      "AgentGate approval needed: sql for prod-db &lt;!here&gt; &amp; &gt;",
+    );
+
+    const fields = payload.blocks[1].fields.map((field: { text: string }) => field.text);
+    expect(fields).toEqual([
+      "*User*\nDeva &amp; &lt;@U123&gt;",
+      "*Tool*\nsql",
+      "*Target*\nprod-db &lt;!here&gt; &amp; &gt;",
+      "*Risk*\nhigh",
+      "*Rule*\nsql.&lt;rule&gt; &amp; &gt;",
+    ]);
+
+    const commandText = payload.blocks[2].text.text as string;
+    expect(commandText.startsWith("*Command*\n```")).toBe(true);
+    expect(commandText.endsWith("```")).toBe(true);
+    const innerCommand = commandText.slice("*Command*\n```".length, -"```".length);
+    expect(innerCommand).not.toContain("```");
+    expect(innerCommand).toContain("`\u200b``");
+    expect(innerCommand).toContain("&lt;!channel&gt; &amp; &lt;evil&gt;");
+  });
+
   it("returns failure when Slack environment variables are missing", async () => {
     const result = await sendApproval(event, approvalId);
 
