@@ -31,7 +31,7 @@ vi.mock("@/lib/supabase", () => ({
 
 import { GET } from "@/app/api/approvals/[id]/route";
 import { POST } from "@/app/api/approvals/route";
-import { handleCreateApproval, handleGetApproval } from "@/lib/approvals";
+import { decideApproval, handleCreateApproval, handleGetApproval } from "@/lib/approvals";
 
 const KEY = "synthetic-project-key-123";
 const EVENT_UUID = "11111111-1111-4111-8111-111111111111";
@@ -79,15 +79,21 @@ function mockSelectChain(result: { data: unknown; error: { message: string } | n
 
 function mockUpdateChain(result: { data: unknown; error: { message: string } | null }) {
   const filters: Record<string, unknown> = {};
+  const gtFilters: Record<string, unknown> = {};
   const chain = {
     eq: (col: string, val: unknown) => {
       filters[col] = val;
+      return chain;
+    },
+    gt: (col: string, val: unknown) => {
+      gtFilters[col] = val;
       return chain;
     },
     select: () => ({
       maybeSingle: async () => result,
     }),
     filters,
+    gtFilters,
   };
   return chain;
 }
@@ -642,5 +648,181 @@ describe("GET /api/approvals/:id", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.text()).not.toContain("secret-internal-sql-error");
     errSpy.mockRestore();
+  });
+});
+
+describe("decideApproval (shared decision logic)", () => {
+  const pendingRow = {
+    id: APPROVAL_UUID,
+    status: "pending",
+    decided_by: null,
+    decided_at: null,
+    created_at: CREATED_AT,
+    events: { project: "acme" },
+  };
+
+  it("approves a pending non-expired approval with conditional status + deadline cutoff", async () => {
+    const nowMs = CREATED_MS + 30_000;
+    const selectChain = mockSelectChain({ data: pendingRow, error: null });
+    const updateChain = mockUpdateChain({
+      data: {
+        id: APPROVAL_UUID,
+        status: "approved",
+        decided_by: "priya",
+        decided_at: new Date(nowMs).toISOString(),
+      },
+      error: null,
+    });
+    state.approvalsSelect.mockReturnValueOnce(selectChain);
+    state.approvalsUpdate.mockReturnValueOnce(updateChain);
+
+    const res = await decideApproval(APPROVAL_UUID, "approve", "priya", { now: () => nowMs });
+    expect(res).toEqual({
+      ok: true,
+      approval: {
+        id: APPROVAL_UUID,
+        status: "approved",
+        decided_by: "priya",
+        decided_at: new Date(nowMs).toISOString(),
+      },
+    });
+    expect(selectChain.filters).toEqual({ id: APPROVAL_UUID, "events.project": "acme" });
+    expect(state.approvalsUpdate).toHaveBeenCalledWith({
+      status: "approved",
+      decided_by: "priya",
+      decided_at: new Date(nowMs).toISOString(),
+    });
+    expect(updateChain.filters).toEqual({ id: APPROVAL_UUID, status: "pending" });
+    expect(updateChain.gtFilters).toEqual({
+      created_at: new Date(nowMs - 120_000).toISOString(),
+    });
+  });
+
+  it("denies a pending non-expired approval", async () => {
+    const nowMs = CREATED_MS + 45_000;
+    state.approvalsSelect.mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }));
+    state.approvalsUpdate.mockReturnValueOnce(
+      mockUpdateChain({
+        data: {
+          id: APPROVAL_UUID,
+          status: "denied",
+          decided_by: "sriman",
+          decided_at: new Date(nowMs).toISOString(),
+        },
+        error: null,
+      }),
+    );
+
+    const res = await decideApproval(APPROVAL_UUID, "deny", "sriman", { now: () => nowMs });
+    expect(res).toEqual({
+      ok: true,
+      approval: {
+        id: APPROVAL_UUID,
+        status: "denied",
+        decided_by: "sriman",
+        decided_at: new Date(nowMs).toISOString(),
+      },
+    });
+    expect(state.approvalsUpdate).toHaveBeenCalledWith({
+      status: "denied",
+      decided_by: "sriman",
+      decided_at: new Date(nowMs).toISOString(),
+    });
+  });
+
+  it.each(["approved", "denied"] as const)(
+    "returns already_decided conflict when status is %s without updating",
+    async (status) => {
+      state.approvalsSelect.mockReturnValueOnce(
+        mockSelectChain({
+          data: {
+            ...pendingRow,
+            status,
+            decided_by: "priya",
+            decided_at: CREATED_AT,
+          },
+          error: null,
+        }),
+      );
+
+      const res = await decideApproval(APPROVAL_UUID, "approve", "sriman", {
+        now: () => CREATED_MS + 10_000,
+      });
+      expect(res).toEqual({ ok: false, reason: "already_decided" });
+      expect(state.approvalsUpdate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns expired conflict when approval is past timeout and marks pending -> expired", async () => {
+    vi.stubEnv("AGENTGATE_APPROVAL_TIMEOUT_SECONDS", "60");
+    const expiredNowMs = CREATED_MS + 60_000;
+    const expireChain = mockUpdateChain({
+      data: { id: APPROVAL_UUID, status: "expired" },
+      error: null,
+    });
+    state.approvalsSelect.mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }));
+    state.approvalsUpdate.mockReturnValueOnce(expireChain);
+
+    const res = await decideApproval(APPROVAL_UUID, "approve", "priya", {
+      now: () => expiredNowMs,
+    });
+    expect(res).toEqual({ ok: false, reason: "expired" });
+    expect(state.approvalsUpdate).toHaveBeenCalledTimes(1);
+    expect(state.approvalsUpdate).toHaveBeenCalledWith({ status: "expired" });
+    expect(expireChain.filters).toEqual({ id: APPROVAL_UUID, status: "pending" });
+  });
+
+  it("prevents concurrent decisions from both succeeding", async () => {
+    const nowMs = CREATED_MS + 20_000;
+    state.approvalsSelect
+      .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }))
+      .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }));
+
+    state.approvalsUpdate
+      .mockReturnValueOnce(
+        mockUpdateChain({
+          data: {
+            id: APPROVAL_UUID,
+            status: "approved",
+            decided_by: "priya",
+            decided_at: new Date(nowMs).toISOString(),
+          },
+          error: null,
+        }),
+      )
+      .mockReturnValueOnce(mockUpdateChain({ data: null, error: null }));
+
+    const [first, second] = await Promise.all([
+      decideApproval(APPROVAL_UUID, "approve", "priya", { now: () => nowMs }),
+      decideApproval(APPROVAL_UUID, "deny", "sriman", { now: () => nowMs }),
+    ]);
+
+    expect(first.ok).toBe(true);
+    expect(second).toEqual({ ok: false, reason: "already_decided" });
+  });
+
+  it("enforces project scoping and returns not_found for cross-project approvals", async () => {
+    vi.stubEnv("AGENTGATE_PROJECT", "project-a");
+    const selectChain = mockSelectChain({ data: null, error: null });
+    state.approvalsSelect.mockReturnValueOnce(selectChain);
+
+    const res = await decideApproval(APPROVAL_UUID, "approve", "priya", {
+      now: () => CREATED_MS + 10_000,
+    });
+    expect(res).toEqual({ ok: false, reason: "not_found" });
+    expect(selectChain.filters).toEqual({
+      id: APPROVAL_UUID,
+      "events.project": "project-a",
+    });
+    expect(state.approvalsUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid UUID and unsupported actions before touching the database", async () => {
+    const badId = await decideApproval("not-a-uuid", "approve", "priya");
+    const badAction = await decideApproval(APPROVAL_UUID, "escalate" as "approve", "priya");
+    expect(badId).toEqual({ ok: false, reason: "invalid_id" });
+    expect(badAction).toEqual({ ok: false, reason: "invalid_action" });
+    expect(state.approvalsSelect).not.toHaveBeenCalled();
+    expect(state.approvalsUpdate).not.toHaveBeenCalled();
   });
 });

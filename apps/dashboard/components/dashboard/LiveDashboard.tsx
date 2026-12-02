@@ -11,6 +11,7 @@ import {
 import { useEvents, useVerdictCounts } from "@/lib/use-live";
 import { hasBrowserDb } from "@/lib/supabase-browser";
 import { demoEvents } from "@/lib/demo";
+import { ApprovalsPanel } from "./ApprovalsPanel";
 import { ConnectionIndicator } from "./ConnectionIndicator";
 import { FeedFilters } from "./FeedFilters";
 import { FeedTable } from "./FeedTable";
@@ -82,8 +83,10 @@ export function LiveDashboard({ demo = false }: { demo?: boolean }) {
         <StatsPanel stats={stats} />
       </section>
 
-      {/* DSH-4 approvals panel goes here (built separately). Use `useApprovals()` from lib/use-live. */}
-      <div data-slot="approvals-panel" />
+      {/* DSH-4 read-only pending approvals panel (uses `useApprovals()` + `useEvents()`). */}
+      <div data-slot="approvals-panel">
+        <ApprovalsPanel />
+      </div>
 
       <section aria-labelledby="feed" className="flex flex-col gap-4">
         <SectionLabel index="02">
