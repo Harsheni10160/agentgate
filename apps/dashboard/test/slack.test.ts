@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 describe("sendApproval", () => {
-  it("sends the approval message with the required fields and buttons", async () => {
+  it("sends the approval message and returns Slack timestamp", async () => {
     vi.stubEnv("SLACK_BOT_TOKEN", "test-token");
     vi.stubEnv("SLACK_CHANNEL_ID", "test-channel");
 
@@ -33,8 +33,9 @@ describe("sendApproval", () => {
     });
     vi.stubGlobal("fetch", mockFetch);
 
-    await sendApproval(event, approvalId);
+    const result = await sendApproval(event, approvalId);
 
+    expect(result).toEqual({ ok: true, ts: "123.456" });
     expect(mockFetch).toHaveBeenCalledOnce();
 
     const request = mockFetch.mock.calls[0];
@@ -78,7 +79,9 @@ describe("sendApproval", () => {
     });
     vi.stubGlobal("fetch", mockFetch);
 
-    await sendApproval({ ...event, input: "a".repeat(600) }, approvalId);
+    const result = await sendApproval({ ...event, input: "a".repeat(600) }, approvalId);
+
+    expect(result).toEqual({ ok: true, ts: undefined });
 
     const payload = JSON.parse(mockFetch.mock.calls[0][1].body as string);
     const command = payload.blocks[2].text.text;
@@ -87,13 +90,14 @@ describe("sendApproval", () => {
     expect(command).not.toContain("a".repeat(501));
   });
 
-  it("throws when Slack environment variables are missing", async () => {
-    await expect(sendApproval(event, approvalId)).rejects.toThrow(
-      "Missing SLACK_BOT_TOKEN / SLACK_CHANNEL_ID",
-    );
+  it("returns failure when Slack environment variables are missing", async () => {
+    const result = await sendApproval(event, approvalId);
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("Missing Slack environment variables");
   });
 
-  it("throws when Slack rejects the message", async () => {
+  it("returns failure when Slack rejects the message", async () => {
     vi.stubEnv("SLACK_BOT_TOKEN", "test-token");
     vi.stubEnv("SLACK_CHANNEL_ID", "test-channel");
 
@@ -105,8 +109,19 @@ describe("sendApproval", () => {
       }),
     );
 
-    await expect(sendApproval(event, approvalId)).rejects.toThrow(
-      "Slack message failed: channel_not_found",
-    );
+    const result = await sendApproval(event, approvalId);
+
+    expect(result).toEqual({ ok: false, error: "channel_not_found" });
+  });
+
+  it("returns failure when the Slack request throws", async () => {
+    vi.stubEnv("SLACK_BOT_TOKEN", "test-token");
+    vi.stubEnv("SLACK_CHANNEL_ID", "test-channel");
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Network error")));
+
+    const result = await sendApproval(event, approvalId);
+
+    expect(result).toEqual({ ok: false, error: "Network error" });
   });
 });
