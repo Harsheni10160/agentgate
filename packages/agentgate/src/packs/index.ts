@@ -3,6 +3,7 @@
  */
 import type { Action, Decision, Policy } from "../types.js";
 import { corePack } from "./core.js";
+import { AI_PACKS } from "./ai/index.js";
 import { INFRA_PACKS } from "./infra.js";
 import { shellMatches } from "./parse.js";
 import type { Pack, PackRule } from "./types.js";
@@ -11,7 +12,7 @@ export type * from "./types.js";
 export { expandLong, parseForMatch, hasFlag } from "./parse.js";
 
 /** All shipped packs. */
-export const PACKS: readonly Pack[] = [corePack, ...INFRA_PACKS];
+export const PACKS: readonly Pack[] = [corePack, ...INFRA_PACKS, ...AI_PACKS];
 
 /** Packs enabled when the policy has no `packs` key. */
 export const DEFAULT_PACKS: readonly string[] = ["core"];

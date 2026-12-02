@@ -7,6 +7,7 @@ import {
   evaluatePacks,
   resolvePackIds,
 } from "../../src/packs/index.js";
+import { AI_PACKS } from "../../src/packs/ai/index.js";
 import { decide } from "../../src/engine/index.js";
 import { validatePolicy } from "../../src/policy.js";
 import type { Policy } from "../../src/types.js";
@@ -26,9 +27,11 @@ const INFRA = [
 ];
 const withPacks = (packs: unknown): Policy => ({ ...structuredClone(policy), packs }) as Policy;
 
+const AI = AI_PACKS.map((p) => p.id);
+
 describe("PACK-1 infrastructure packs", () => {
-  it("ships core plus the 10 infra packs", () =>
-    expect(PACKS.map((p) => p.id)).toEqual(["core", ...INFRA]));
+  it("ships core, the 10 infra packs, then the AI-era packs", () =>
+    expect(PACKS.map((p) => p.id)).toEqual(["core", ...INFRA, ...AI]));
   it.each(INFRA)("%s has >=4 rules, each with >=2 block and >=2 allow examples", (id) => {
     const pack = PACKS.find((p) => p.id === id)!;
     expect(pack.rules.length).toBeGreaterThanOrEqual(4);
@@ -39,15 +42,16 @@ describe("PACK-1 infrastructure packs", () => {
     }
   });
   it("keeps DEFAULT_PACKS as core only", () => expect(DEFAULT_PACKS).toEqual(["core"]));
-  it("recommended preset expands to all 11 packs", () => {
-    expect(PACK_PRESETS.recommended).toEqual(["core", ...INFRA]);
-    expect(resolvePackIds(["recommended"])).toEqual(["core", ...INFRA]);
+  it("recommended preset expands to every shipped pack", () => {
+    expect(PACK_PRESETS.recommended).toEqual(["core", ...INFRA, ...AI]);
+    expect(resolvePackIds(["recommended"])).toEqual(["core", ...INFRA, ...AI]);
     expect(resolvePackIds(["git", "recommended", "core"])).toEqual([
       "git",
       "core",
       ...INFRA.filter((i) => i !== "git"),
+      ...AI,
     ]);
-    expect(enabledPacks(withPacks(["recommended"]))).toHaveLength(11);
+    expect(enabledPacks(withPacks(["recommended"]))).toHaveLength(1 + INFRA.length + AI.length);
   });
   it("policy accepts the recommended preset", () =>
     expect(() => validatePolicy(withPacks(["recommended"]))).not.toThrow());

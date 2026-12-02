@@ -1,5 +1,6 @@
 /**
- * Command-line reading shared by the pack evaluator and function matchers.
+ * Command-line reading shared by every pack family (core, infra, AI-era)
+ * so a parsing fix lands in all of them at once.
  * Lives apart from index.ts so packs can import it without a cycle.
  */
 import { inlineScript, parseCommands, type SimpleCommand } from "../engine/shell.js";
@@ -47,7 +48,9 @@ export function parseForMatch(words: string[], wantSub: boolean): ParsedCommand 
     else if (!end && w.startsWith("-") && w.length > 1) {
       raw.push(w);
       // A value-taking global option before the subcommand eats the next word.
-      if (wantSub && sub === undefined && globals.includes(w)) i++;
+      // `--opt=value` carries its own value; long prefixes expand (`--tok` -> `--token`).
+      const takesValue = !w.includes("=") && globals.includes(expandLong(w, globals));
+      if (wantSub && sub === undefined && takesValue) i++;
     } else if (wantSub && sub === undefined && prefixes.includes(w.toLowerCase())) continue;
     else if (wantSub && sub === undefined) sub = w;
     else args.push(w);
