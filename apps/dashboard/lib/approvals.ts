@@ -6,7 +6,7 @@
  */
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import { parseEvent, type EventRow } from "@/lib/events";
+import { clean, MAX_SHORT, parseEvent, type EventRow } from "@/lib/events";
 import { serverDb } from "@/lib/supabase";
 
 export const MAX_BODY_BYTES = 16 * 1024;
@@ -17,6 +17,7 @@ export const NO_STORE_HEADERS = { "cache-control": "no-store" } as const;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired";
+export type ApprovalAction = "approve" | "deny";
 
 export interface ApprovalRecord {
   id: string;
@@ -25,6 +26,13 @@ export interface ApprovalRecord {
   decided_at: string | null;
   created_at?: string;
 }
+
+export type DecideApprovalResult =
+  | { ok: true; approval: ApprovalRecord }
+  | {
+      ok: false;
+      reason: "invalid_id" | "invalid_action" | "not_found" | "already_decided" | "expired";
+    };
 
 export type ApprovalNotifier = (event: EventRow, approvalId: string) => Promise<void>;
 
@@ -324,4 +332,104 @@ export async function handleGetApproval(
     console.error("[api/approvals] fetch failed:", e instanceof Error ? e.message : e);
     return jsonError(500, "failed to fetch approval", {}, NO_STORE_HEADERS);
   }
+}
+
+/**
+ * Shared atomic approval decision helper (SLK-2 / DSH-4).
+ * Enforces project scoping, timeout expiry, and conditional `status='pending'` updates
+ * so concurrent decisions or expired approvals can never overwrite or succeed.
+ */
+export async function decideApproval(
+  id: string,
+  action: ApprovalAction,
+  decidedBy: string,
+  deps: Pick<ApprovalDeps, "now"> = {},
+): Promise<DecideApprovalResult> {
+  if (action !== "approve" && action !== "deny") {
+    return { ok: false, reason: "invalid_action" };
+  }
+  if (!isValidUuid(id)) {
+    return { ok: false, reason: "invalid_id" };
+  }
+  const actor = clean(decidedBy.trim(), MAX_SHORT);
+  if (!actor) {
+    throw new Error("decidedBy must be a non-empty string");
+  }
+
+  const timeoutSeconds = getApprovalTimeoutSeconds();
+  const nowFn = deps.now ?? Date.now;
+  const project = serverProject();
+  const db = serverDb();
+
+  const { data: row, error: fetchErr } = await db
+    .from("approvals")
+    .select("id, status, decided_by, decided_at, created_at, events!inner(project)")
+    .eq("id", id)
+    .eq("events.project", project)
+    .maybeSingle();
+
+  if (fetchErr) throw new Error(fetchErr.message);
+  if (!row) return { ok: false, reason: "not_found" };
+
+  const record = row as unknown as ApprovalRecord & { created_at: string };
+  if (record.status === "expired") {
+    return { ok: false, reason: "expired" };
+  }
+  if (record.status !== "pending") {
+    return { ok: false, reason: "already_decided" };
+  }
+
+  const checkNowMs = nowFn();
+  if (isApprovalExpired(record.created_at, timeoutSeconds, checkNowMs)) {
+    const { error: expireErr } = await db
+      .from("approvals")
+      .update({ status: "expired" })
+      .eq("id", record.id)
+      .eq("status", "pending")
+      .select("id, status")
+      .maybeSingle();
+    if (expireErr) throw new Error(expireErr.message);
+    return { ok: false, reason: "expired" };
+  }
+
+  const updateNowMs = nowFn();
+  const decidedAt = new Date(updateNowMs).toISOString();
+  const cutoffIso = new Date(updateNowMs - timeoutSeconds * 1000).toISOString();
+  const nextStatus: ApprovalStatus = action === "approve" ? "approved" : "denied";
+
+  // Atomic conditional update: guards against concurrent decisions and mid-flight expiry.
+  const { data: updatedRow, error: updateErr } = await db
+    .from("approvals")
+    .update({
+      status: nextStatus,
+      decided_by: actor,
+      decided_at: decidedAt,
+    })
+    .eq("id", record.id)
+    .eq("status", "pending")
+    .gt("created_at", cutoffIso)
+    .select("id, status, decided_by, decided_at")
+    .maybeSingle();
+
+  if (updateErr) throw new Error(updateErr.message);
+
+  if (!updatedRow) {
+    if (isApprovalExpired(record.created_at, timeoutSeconds, updateNowMs)) {
+      const { error: expireErr } = await db
+        .from("approvals")
+        .update({ status: "expired" })
+        .eq("id", record.id)
+        .eq("status", "pending")
+        .select("id, status")
+        .maybeSingle();
+      if (expireErr) throw new Error(expireErr.message);
+      return { ok: false, reason: "expired" };
+    }
+    return { ok: false, reason: "already_decided" };
+  }
+
+  return {
+    ok: true,
+    approval: updatedRow as unknown as ApprovalRecord,
+  };
 }

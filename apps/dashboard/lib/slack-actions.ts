@@ -8,19 +8,16 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import {
-  getApprovalTimeoutSeconds,
-  isApprovalExpired,
+  decideApproval,
   isValidUuid,
   NO_STORE_HEADERS,
-  serverProject,
-  type ApprovalRecord,
+  type ApprovalAction,
 } from "@/lib/approvals";
 import { clean, MAX_SHORT } from "@/lib/events";
-import { serverDb } from "@/lib/supabase";
 
 export const SLACK_REPLAY_WINDOW_SECONDS = 5 * 60;
 
-export type SlackDecisionAction = "approve" | "deny";
+export type SlackDecisionAction = ApprovalAction;
 
 export interface ParsedSlackAction {
   action: SlackDecisionAction;
@@ -159,83 +156,17 @@ export async function handleSlackAction(
     return jsonError(400, parsed.error);
   }
 
-  let timeoutSeconds: number;
-  try {
-    timeoutSeconds = getApprovalTimeoutSeconds();
-  } catch (e) {
-    console.error(
-      "[api/slack/actions] invalid timeout config:",
-      e instanceof Error ? e.message : e,
-    );
-    return jsonError(500, "invalid server configuration");
-  }
-
   const { action, approvalId, decidedBy } = parsed.data;
-  const project = serverProject();
 
   try {
-    const db = serverDb();
-    const { data: row, error: fetchErr } = await db
-      .from("approvals")
-      .select("id, status, decided_by, decided_at, created_at, events!inner(project)")
-      .eq("id", approvalId)
-      .eq("events.project", project)
-      .maybeSingle();
-
-    if (fetchErr) throw new Error(fetchErr.message);
-    if (!row) return jsonError(404, "approval not found");
-
-    const record = row as unknown as ApprovalRecord & { created_at: string };
-    if (record.status !== "pending") {
-      return jsonError(409, "approval already decided or expired");
-    }
-
-    const checkNowMs = nowFn();
-    if (isApprovalExpired(record.created_at, timeoutSeconds, checkNowMs)) {
-      const { error: expireErr } = await db
-        .from("approvals")
-        .update({ status: "expired" })
-        .eq("id", record.id)
-        .eq("status", "pending")
-        .select("id, status")
-        .maybeSingle();
-      if (expireErr) throw new Error(expireErr.message);
-      return jsonError(409, "approval has expired");
-    }
-
-    const updateNowMs = nowFn();
-    const decidedAt = new Date(updateNowMs).toISOString();
-    const cutoffIso = new Date(updateNowMs - timeoutSeconds * 1000).toISOString();
-    const nextStatus = action === "approve" ? "approved" : "denied";
-
-    // Atomic conditional update: guards against concurrent decisions and mid-flight expiry.
-    const { data: updatedRow, error: updateErr } = await db
-      .from("approvals")
-      .update({
-        status: nextStatus,
-        decided_by: decidedBy,
-        decided_at: decidedAt,
-      })
-      .eq("id", record.id)
-      .eq("status", "pending")
-      .gt("created_at", cutoffIso)
-      .select("id, status, decided_by, decided_at")
-      .maybeSingle();
-
-    if (updateErr) throw new Error(updateErr.message);
-
-    if (!updatedRow) {
-      if (isApprovalExpired(record.created_at, timeoutSeconds, updateNowMs)) {
-        const { error: expireErr } = await db
-          .from("approvals")
-          .update({ status: "expired" })
-          .eq("id", record.id)
-          .eq("status", "pending")
-          .select("id, status")
-          .maybeSingle();
-        if (expireErr) throw new Error(expireErr.message);
+    const result = await decideApproval(approvalId, action, decidedBy, { now: nowFn });
+    if (!result.ok) {
+      if (result.reason === "not_found") return jsonError(404, "approval not found");
+      if (result.reason === "expired") return jsonError(409, "approval has expired");
+      if (result.reason === "already_decided") {
+        return jsonError(409, "approval already decided or expired");
       }
-      return jsonError(409, "approval already decided or expired");
+      return jsonError(400, "invalid approval request");
     }
 
     return NextResponse.json({ ok: true }, { status: 200, headers: NO_STORE_HEADERS });
