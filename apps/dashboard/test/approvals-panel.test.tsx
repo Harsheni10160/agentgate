@@ -29,9 +29,10 @@ vi.mock("@/lib/use-live", () => ({
 
 import {
   ApprovalsPanel,
-  DISABLED_DECISION_TOOLTIP,
+  ApprovalsPanelView,
   formatWaitingTime,
   selectPendingApprovals,
+  submitApprovalDecision,
 } from "@/components/dashboard/ApprovalsPanel";
 import { LiveDashboard } from "@/components/dashboard/LiveDashboard";
 
@@ -177,7 +178,7 @@ describe("ApprovalsPanel", () => {
     expect(renderToStaticMarkup(<ApprovalsPanel />)).toContain("waiting 43s");
   });
 
-  it("keeps Approve and Deny buttons disabled with Sign-in coming soon tooltip and no decision handlers", async () => {
+  it("renders enabled Approve and Deny buttons without stale Read-only or Sign-in coming soon text", () => {
     vi.useFakeTimers();
     vi.setSystemTime(BASE_MS + 10_000);
 
@@ -190,17 +191,81 @@ describe("ApprovalsPanel", () => {
     expect(buttons[0]).toContain("Approve");
     expect(buttons[1]).toContain("Deny");
     for (const btn of buttons) {
-      expect(btn).toContain("disabled");
-      expect(btn).toContain(`title="${DISABLED_DECISION_TOOLTIP}"`);
+      expect(btn).not.toMatch(/\sdisabled(?:=|>|\s)/);
+      expect(btn).toContain('aria-busy="false"');
     }
+    expect(html).not.toContain("Read-only");
+    expect(html).not.toContain("Sign-in coming soon");
+  });
 
-    // Verify component schedules a 1s interval and never calls a decision endpoint.
-    const { readFileSync } = await import("node:fs");
-    const src = readFileSync("components/dashboard/ApprovalsPanel.tsx", "utf8");
-    expect(src).toContain("setInterval");
-    expect(src).toContain("1000");
-    expect(src).not.toContain("/decide");
-    expect(src).not.toContain("fetch(");
+  it("disables both buttons while a decision request is in progress and displays request errors", () => {
+    const approval = makeApproval("a1", "e1", "pending", 0);
+    const eventById = new Map([["e1", makeEvent("e1")]]);
+
+    const html = renderToStaticMarkup(
+      <ApprovalsPanelView
+        pending={[approval]}
+        eventById={eventById}
+        nowMs={BASE_MS + 15_000}
+        pendingIds={{ a1: true }}
+        error="Approval already decided"
+        onDecide={() => {}}
+      />,
+    );
+
+    const buttons = html.match(/<button\b[^>]*>.*?<\/button>/g) ?? [];
+    expect(buttons).toHaveLength(2);
+    for (const btn of buttons) {
+      expect(btn).toMatch(/\sdisabled=""/);
+      expect(btn).toContain('aria-busy="true"');
+    }
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Approval already decided");
+  });
+
+  it("submits approve and deny POST requests and surfaces useful errors on failure", async () => {
+    const approveFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    });
+    const approveRes = await submitApprovalDecision(
+      "a-123",
+      "approve",
+      approveFetch as unknown as typeof fetch,
+    );
+    expect(approveRes).toEqual({ ok: true });
+    expect(approveFetch).toHaveBeenCalledWith("/api/approvals/a-123/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "approve" }),
+    });
+
+    const denyFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Approval has expired" }),
+    });
+    const denyRes = await submitApprovalDecision(
+      "a-123",
+      "deny",
+      denyFetch as unknown as typeof fetch,
+    );
+    expect(denyRes).toEqual({ ok: false, error: "Approval has expired" });
+
+    const unauthFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: "Unauthorized" }),
+    });
+    expect(
+      await submitApprovalDecision("a-123", "approve", unauthFetch as unknown as typeof fetch),
+    ).toEqual({ ok: false, error: "Session expired. Please sign in again." });
+
+    const networkFetch = vi.fn().mockRejectedValue(new Error("connection reset"));
+    expect(
+      await submitApprovalDecision("a-123", "deny", networkFetch as unknown as typeof fetch),
+    ).toEqual({ ok: false, error: "Network error while trying to deny approval." });
   });
 
   it('renders inside LiveDashboard data-slot="approvals-panel"', () => {
@@ -216,6 +281,7 @@ describe("ApprovalsPanel", () => {
       html.indexOf('<section aria-labelledby="feed"'),
     );
     expect(slotSection).toContain("Pending approvals");
-    expect(slotSection).toContain("Sign-in coming soon");
+    expect(slotSection).not.toContain("Sign-in coming soon");
+    expect(slotSection).not.toContain("Read-only");
   });
 });
