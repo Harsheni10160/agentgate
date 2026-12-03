@@ -27,10 +27,25 @@ import { createSession } from "@/lib/auth";
 const SESSION_SECRET = "synthetic-session-secret-for-decide-route";
 const APPROVAL_UUID = "22222222-2222-4222-8222-222222222222";
 
-function makeReq(body: unknown) {
-  return new Request(`http://localhost/api/approvals/${APPROVAL_UUID}/decide`, {
+function makeReq(
+  body: unknown,
+  headerOverrides: Record<string, string | null> = {},
+  url = `http://localhost/api/approvals/${APPROVAL_UUID}/decide`,
+) {
+  const headers = new Headers({
+    origin: "http://localhost",
+    "content-type": "application/json",
+  });
+  for (const [key, value] of Object.entries(headerOverrides)) {
+    if (value === null) {
+      headers.delete(key);
+    } else {
+      headers.set(key, value);
+    }
+  }
+  return new Request(url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
@@ -47,6 +62,121 @@ afterEach(() => {
 });
 
 describe("POST /api/approvals/[id]/decide", () => {
+  it("rejects wrong-origin, missing-origin, and cross-site requests with 403 before decideApproval runs", async () => {
+    mocks.cookieToken = await createSession();
+
+    const invalidRequests = [
+      makeReq({ action: "approve" }, { origin: "https://evil.example" }),
+      makeReq({ action: "approve" }, { origin: "http://localhost:3001" }),
+      makeReq({ action: "approve" }, { origin: "https://localhost" }),
+      makeReq({ action: "approve" }, { origin: "null" }),
+      makeReq({ action: "approve" }, { origin: "http://localhost/dashboard" }),
+      makeReq({ action: "approve" }, { origin: null }),
+      makeReq({ action: "approve" }, { "sec-fetch-site": "cross-site" }),
+      makeReq({ action: "approve" }, { "sec-fetch-site": "same-site" }),
+    ];
+
+    for (const req of invalidRequests) {
+      const res = await POST(req, {
+        params: Promise.resolve({ id: APPROVAL_UUID }),
+      });
+      expect(res.status).toBe(403);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+
+    expect(mocks.decideApproval).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-JSON and missing Content-Type requests with 415 before decideApproval runs", async () => {
+    mocks.cookieToken = await createSession();
+
+    const nonJsonTypes: Array<string | null> = [
+      null,
+      "",
+      "text/plain",
+      "text/plain; charset=utf-8",
+      "application/x-www-form-urlencoded",
+      "multipart/form-data; boundary=----agentgate",
+      "application/json-patch+json",
+      "text/plain; application/json",
+    ];
+
+    for (const contentType of nonJsonTypes) {
+      const res = await POST(makeReq({ action: "approve" }, { "content-type": contentType }), {
+        params: Promise.resolve({ id: APPROVAL_UUID }),
+      });
+      expect(res.status).toBe(415);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+
+    expect(mocks.decideApproval).not.toHaveBeenCalled();
+  });
+
+  it("accepts same-origin proxy headers and application/json with charset", async () => {
+    mocks.cookieToken = await createSession();
+    const approval = {
+      id: APPROVAL_UUID,
+      status: "approved" as const,
+      decided_by: "dashboard",
+      decided_at: "2026-12-03T10:00:00.000Z",
+    };
+    mocks.decideApproval.mockResolvedValueOnce({ ok: true, approval });
+
+    const res = await POST(
+      makeReq(
+        { action: "approve" },
+        {
+          origin: "https://dashboard.agentgate.dev",
+          "x-forwarded-host": "dashboard.agentgate.dev",
+          "x-forwarded-proto": "https",
+          "sec-fetch-site": "same-origin",
+          "content-type": "Application/JSON; charset=utf-8",
+        },
+        `http://internal.local/api/approvals/${APPROVAL_UUID}/decide`,
+      ),
+      { params: Promise.resolve({ id: APPROVAL_UUID }) },
+    );
+    expect(res.status).toBe(200);
+    expect(mocks.decideApproval).toHaveBeenCalledWith(APPROVAL_UUID, "approve", "dashboard");
+  });
+
+  it("rejects oversized request bodies exceeding 4 KB with 413 before decideApproval runs", async () => {
+    mocks.cookieToken = await createSession();
+
+    const oversizedPayload = JSON.stringify({
+      action: "approve",
+      padding: "a".repeat(5 * 1024),
+    });
+    const res = await POST(makeReq(oversizedPayload), {
+      params: Promise.resolve({ id: APPROVAL_UUID }),
+    });
+    expect(res.status).toBe(413);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"action":"approve","p":"'));
+        controller.enqueue(new TextEncoder().encode("b".repeat(5 * 1024)));
+        controller.close();
+      },
+    });
+    const streamedReq = new Request(`http://localhost/api/approvals/${APPROVAL_UUID}/decide`, {
+      method: "POST",
+      headers: {
+        origin: "http://localhost",
+        "content-type": "application/json",
+      },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    const streamedRes = await POST(streamedReq, {
+      params: Promise.resolve({ id: APPROVAL_UUID }),
+    });
+    expect(streamedRes.status).toBe(413);
+    expect(streamedRes.headers.get("cache-control")).toBe("no-store");
+    expect(mocks.decideApproval).not.toHaveBeenCalled();
+  });
+
   it("returns 401 when session cookie is missing", async () => {
     const res = await POST(makeReq({ action: "approve" }), {
       params: Promise.resolve({ id: APPROVAL_UUID }),
