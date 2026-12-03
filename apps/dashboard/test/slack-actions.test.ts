@@ -25,7 +25,7 @@ vi.mock("@/lib/supabase", () => ({
 }));
 
 import { POST } from "@/app/api/slack/actions/route";
-import { handleSlackAction } from "@/lib/slack-actions";
+import { handleSlackAction, validateSlackResponseUrl } from "@/lib/slack-actions";
 
 const SIGNING_SECRET = "synthetic-slack-signing-secret-123";
 const FAKE_APPROVAL_ID = "00000000-0000-0000-0000-000000000000";
@@ -552,9 +552,24 @@ describe("POST /api/slack/actions", () => {
       };
 
       // Simulate two concurrent requests that both read `pending`, only first wins conditional update.
+      // Loser re-reads latest winning record.
+      const decidedAt = new Date(WITHIN_WINDOW_MS).toISOString();
       state.approvalsSelect
         .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }))
-        .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }));
+        .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }))
+        .mockReturnValueOnce(
+          mockSelectChain({
+            data: {
+              id: FAKE_APPROVAL_ID,
+              status: "approved",
+              decided_by: "priya",
+              decided_at: decidedAt,
+              created_at: CREATED_AT,
+              events: { project: "acme" },
+            },
+            error: null,
+          }),
+        );
 
       const firstChain = mockUpdateChain({
         data: {
@@ -651,6 +666,530 @@ describe("POST /api/slack/actions", () => {
       );
       expect(envErrRes.status).toBe(500);
       expect(await envErrRes.text()).not.toContain("SUPABASE_URL");
+
+      errSpy.mockRestore();
+    });
+  });
+
+  describe("SLK-4 message replacement", () => {
+    const VALID_RESPONSE_URL = "https://hooks.slack.com/actions/T123/456/secret-token";
+    const SAMPLE_MESSAGE = {
+      text: "AgentGate approval needed: sql for prod-db",
+      blocks: [
+        {
+          type: "header",
+          text: { type: "plain_text", text: "AgentGate approval needed" },
+        },
+        {
+          type: "section",
+          fields: [
+            { type: "mrkdwn", text: "*User*\nclaude" },
+            { type: "mrkdwn", text: "*Tool*\nsql" },
+          ],
+        },
+        {
+          type: "section",
+          text: { type: "mrkdwn", text: "*Command*\n```DROP TABLE users```" },
+        },
+        {
+          type: "actions",
+          elements: [
+            { type: "button", action_id: "approve", value: FAKE_APPROVAL_ID },
+            { type: "button", action_id: "deny", value: FAKE_APPROVAL_ID },
+          ],
+        },
+      ],
+    };
+
+    function stubPendingDecision(status: "approved" | "denied", decidedBy: string) {
+      const decidedAt = new Date(WITHIN_WINDOW_MS).toISOString();
+      state.approvalsSelect.mockReturnValueOnce(
+        mockSelectChain({
+          data: {
+            id: FAKE_APPROVAL_ID,
+            status: "pending",
+            decided_by: null,
+            decided_at: null,
+            created_at: CREATED_AT,
+            events: { project: "acme" },
+          },
+          error: null,
+        }),
+      );
+      state.approvalsUpdate.mockReturnValueOnce(
+        mockUpdateChain({
+          data: {
+            id: FAKE_APPROVAL_ID,
+            status,
+            decided_by: decidedBy,
+            decided_at: decidedAt,
+          },
+          error: null,
+        }),
+      );
+      return decidedAt;
+    }
+
+    it("replaces original Slack message on approval with actor, exact timestamp, original command, and no buttons", async () => {
+      const decidedAt = stubPendingDecision("approved", "priya");
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            response_url: VALID_RESPONSE_URL,
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+      );
+      const res = await handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(mockFetch).toHaveBeenCalledOnce();
+
+      const [calledUrl, init] = mockFetch.mock.calls[0];
+      expect(calledUrl).toBe(VALID_RESPONSE_URL);
+      expect(init.method).toBe("POST");
+
+      const body = JSON.parse(init.body as string);
+      expect(body.replace_original).toBe(true);
+      expect(body.text).toContain("✅ Approved");
+      expect(body.text).toContain("priya");
+      expect(body.text).toContain(decidedAt);
+      expect(body.text).toContain("DROP TABLE users");
+
+      const serializedBlocks = JSON.stringify(body.blocks);
+      expect(serializedBlocks).toContain("✅ Approved");
+      expect(serializedBlocks).toContain("priya");
+      expect(serializedBlocks).toContain(decidedAt);
+      expect(serializedBlocks).toContain("DROP TABLE users");
+      expect(body.blocks.some((b: { type: string }) => b.type === "actions")).toBe(false);
+      expect(serializedBlocks).not.toContain('"button"');
+    });
+
+    it("replaces original Slack message on denial with ❌ Denied and exact decided_at", async () => {
+      const decidedAt = stubPendingDecision("denied", "sriman");
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            user: { id: "U999", name: "sriman" },
+            actions: [{ action_id: "deny", value: FAKE_APPROVAL_ID }],
+            response_url: "https://hooks.slack-gov.com/actions/T123/456/gov-token",
+            message: { text: "git push --force origin main" },
+          }),
+        ),
+      );
+      const res = await handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(mockFetch).toHaveBeenCalledOnce();
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      expect(body.replace_original).toBe(true);
+      expect(body.text).toContain("❌ Denied");
+      expect(body.text).toContain("sriman");
+      expect(body.text).toContain(decidedAt);
+      expect(body.text).toContain("git push --force origin main");
+      expect(body.blocks.some((b: { type: string }) => b.type === "actions")).toBe(false);
+    });
+
+    it("validates Slack response_url strictly (HTTPS + trusted Slack hosts only)", () => {
+      expect(validateSlackResponseUrl("https://hooks.slack.com/actions/T/1/abc")).toBe(
+        "https://hooks.slack.com/actions/T/1/abc",
+      );
+      expect(validateSlackResponseUrl("https://edge.hooks.slack.com/actions/T/1/abc")).toBe(
+        "https://edge.hooks.slack.com/actions/T/1/abc",
+      );
+      expect(validateSlackResponseUrl("https://hooks.slack-gov.com/actions/T/1/abc")).toBe(
+        "https://hooks.slack-gov.com/actions/T/1/abc",
+      );
+      expect(validateSlackResponseUrl("https://sub.hooks.slack-gov.com/actions/T/1/abc")).toBe(
+        "https://sub.hooks.slack-gov.com/actions/T/1/abc",
+      );
+
+      for (const badUrl of [
+        "",
+        "not-a-url",
+        "http://hooks.slack.com/actions/T/1/abc",
+        "https://evil.com/actions/T/1/abc",
+        "https://hooks.slack.com.evil.com/actions/T/1/abc",
+        "https://evil-hooks.slack.com/actions/T/1/abc",
+        "https://slack.com/api/chat.update",
+        "https://user:pass@hooks.slack.com/actions/T/1/abc",
+        "https://hooks.slack.com:8443/actions/T/1/abc",
+        "https://127.0.0.1/actions",
+      ]) {
+        expect(validateSlackResponseUrl(badUrl)).toBeNull();
+      }
+    });
+
+    it("rejects untrusted response_url safely without calling fetch while preserving decision", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      stubPendingDecision("approved", "priya");
+      const mockFetch = vi.fn();
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            response_url: "https://evil.example.com/steal-token",
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+      );
+      const res = await handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(errSpy).toHaveBeenCalled();
+      errSpy.mockRestore();
+    });
+
+    it("keeps saved decision and returns { ok: true } when Slack replacement network request fails", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      // Network rejection
+      stubPendingDecision("approved", "priya");
+      const throwingFetch = vi
+        .fn()
+        .mockRejectedValue(new Error(`connect failed for ${VALID_RESPONSE_URL}`));
+      const res1 = await handleSlackAction(
+        makeSignedRequest(
+          makeSlackBody(
+            makeBlockActionPayload({ response_url: VALID_RESPONSE_URL, message: SAMPLE_MESSAGE }),
+          ),
+        ),
+        { now: () => WITHIN_WINDOW_MS, fetch: throwingFetch as unknown as typeof fetch },
+      );
+      expect(res1.status).toBe(200);
+      expect(await res1.json()).toEqual({ ok: true });
+      expect(errSpy).toHaveBeenCalledWith(
+        "[api/slack/actions] Slack message update failed:",
+        "connect failed for [redacted-url]",
+      );
+
+      // Non-OK HTTP status from Slack
+      stubPendingDecision("denied", "sriman");
+      const errorStatusFetch = vi.fn().mockResolvedValue({ ok: false, status: 500 });
+      const res2 = await handleSlackAction(
+        makeSignedRequest(
+          makeSlackBody(
+            makeBlockActionPayload({
+              actions: [{ action_id: "deny", value: FAKE_APPROVAL_ID }],
+              response_url: VALID_RESPONSE_URL,
+              message: SAMPLE_MESSAGE,
+            }),
+          ),
+        ),
+        { now: () => WITHIN_WINDOW_MS, fetch: errorStatusFetch as unknown as typeof fetch },
+      );
+      expect(res2.status).toBe(200);
+      expect(await res2.json()).toEqual({ ok: true });
+
+      errSpy.mockRestore();
+    });
+
+    it("updates Slack message with actual status and actor when already approved", async () => {
+      const decidedAt = "2026-12-02T10:00:15.000Z";
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
+      state.approvalsSelect.mockReturnValueOnce(
+        mockSelectChain({
+          data: {
+            id: FAKE_APPROVAL_ID,
+            status: "approved",
+            decided_by: "priya",
+            decided_at: decidedAt,
+            created_at: CREATED_AT,
+            events: { project: "acme" },
+          },
+          error: null,
+        }),
+      );
+
+      // Different user tries to deny an already-approved request.
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            user: { id: "U999", name: "sriman" },
+            actions: [{ action_id: "deny", value: FAKE_APPROVAL_ID }],
+            response_url: VALID_RESPONSE_URL,
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+      );
+      const res = await handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+
+      expect(res.status).toBe(409);
+      expect(state.approvalsUpdate).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledOnce();
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      expect(body.replace_original).toBe(true);
+      expect(body.text).toContain("✅ Approved");
+      expect(body.text).toContain("priya");
+      expect(body.text).toContain(decidedAt);
+      expect(body.text).toContain("DROP TABLE users");
+      expect(body.text).not.toContain("sriman");
+      expect(body.text).not.toContain("❌ Denied");
+      expect(body.blocks.some((b: { type: string }) => b.type === "actions")).toBe(false);
+    });
+
+    it("updates Slack message with actual status and actor when already denied", async () => {
+      const decidedAt = "2026-12-02T10:00:20.000Z";
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
+      state.approvalsSelect.mockReturnValueOnce(
+        mockSelectChain({
+          data: {
+            id: FAKE_APPROVAL_ID,
+            status: "denied",
+            decided_by: "sriman",
+            decided_at: decidedAt,
+            created_at: CREATED_AT,
+            events: { project: "acme" },
+          },
+          error: null,
+        }),
+      );
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            user: { id: "U123", name: "priya" },
+            actions: [{ action_id: "approve", value: FAKE_APPROVAL_ID }],
+            response_url: VALID_RESPONSE_URL,
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+      );
+      const res = await handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+
+      expect(res.status).toBe(409);
+      expect(state.approvalsUpdate).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledOnce();
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      expect(body.replace_original).toBe(true);
+      expect(body.text).toContain("❌ Denied");
+      expect(body.text).toContain("sriman");
+      expect(body.text).toContain(decidedAt);
+      expect(body.text).toContain("DROP TABLE users");
+      expect(body.text).not.toContain("priya");
+      expect(body.blocks.some((b: { type: string }) => b.type === "actions")).toBe(false);
+    });
+
+    it("updates Slack message with expired status when approval has expired", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
+      const expiredMs = CREATED_MS + 120_000;
+      state.approvalsSelect.mockReturnValueOnce(
+        mockSelectChain({
+          data: {
+            id: FAKE_APPROVAL_ID,
+            status: "pending",
+            decided_by: null,
+            decided_at: null,
+            created_at: CREATED_AT,
+            events: { project: "acme" },
+          },
+          error: null,
+        }),
+      );
+      state.approvalsUpdate.mockReturnValueOnce(
+        mockUpdateChain({
+          data: { id: FAKE_APPROVAL_ID, status: "expired", decided_by: null, decided_at: null },
+          error: null,
+        }),
+      );
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            response_url: VALID_RESPONSE_URL,
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+        { timestamp: String(Math.floor(expiredMs / 1000)) },
+      );
+      const res = await handleSlackAction(req, {
+        now: () => expiredMs,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+
+      expect(res.status).toBe(409);
+      expect(mockFetch).toHaveBeenCalledOnce();
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      expect(body.replace_original).toBe(true);
+      expect(body.text).toContain("Expired");
+      expect(body.text).toContain("DROP TABLE users");
+      expect(body.text).not.toContain("✅ Approved");
+      expect(body.text).not.toContain("❌ Denied");
+      expect(body.blocks.some((b: { type: string }) => b.type === "actions")).toBe(false);
+    });
+
+    it("updates Slack message for losing concurrent click with winning decision and returns 409", async () => {
+      const decidedAt = new Date(WITHIN_WINDOW_MS).toISOString();
+      const pendingRow = {
+        id: FAKE_APPROVAL_ID,
+        status: "pending",
+        decided_by: null,
+        decided_at: null,
+        created_at: CREATED_AT,
+        events: { project: "acme" },
+      };
+
+      state.approvalsSelect
+        .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }))
+        .mockReturnValueOnce(mockSelectChain({ data: pendingRow, error: null }))
+        .mockReturnValueOnce(
+          mockSelectChain({
+            data: {
+              id: FAKE_APPROVAL_ID,
+              status: "approved",
+              decided_by: "priya",
+              decided_at: decidedAt,
+              created_at: CREATED_AT,
+              events: { project: "acme" },
+            },
+            error: null,
+          }),
+        );
+
+      state.approvalsUpdate
+        .mockReturnValueOnce(
+          mockUpdateChain({
+            data: {
+              id: FAKE_APPROVAL_ID,
+              status: "approved",
+              decided_by: "priya",
+              decided_at: decidedAt,
+            },
+            error: null,
+          }),
+        )
+        .mockReturnValueOnce(mockUpdateChain({ data: null, error: null }));
+
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
+      const req1 = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            user: { id: "U123", name: "priya" },
+            actions: [{ action_id: "approve", value: FAKE_APPROVAL_ID }],
+            response_url: VALID_RESPONSE_URL,
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+      );
+      const req2 = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({
+            user: { id: "U999", name: "sriman" },
+            actions: [{ action_id: "deny", value: FAKE_APPROVAL_ID }],
+            response_url: VALID_RESPONSE_URL,
+            message: SAMPLE_MESSAGE,
+          }),
+        ),
+      );
+
+      const [res1, res2] = await Promise.all([
+        handleSlackAction(req1, {
+          now: () => WITHIN_WINDOW_MS,
+          fetch: mockFetch as unknown as typeof fetch,
+        }),
+        handleSlackAction(req2, {
+          now: () => WITHIN_WINDOW_MS,
+          fetch: mockFetch as unknown as typeof fetch,
+        }),
+      ]);
+
+      expect(res1.status).toBe(200);
+      expect(res2.status).toBe(409);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      for (const call of mockFetch.mock.calls) {
+        const body = JSON.parse(call[1].body as string);
+        expect(body.text).toContain("✅ Approved");
+        expect(body.text).toContain("priya");
+        expect(body.text).not.toContain("sriman");
+        expect(body.text).not.toContain("❌ Denied");
+      }
+    });
+
+    it("enforces response_url SSRF validation on already-decided/expired replies and skips fetch for invalid IDs or not-found", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const mockFetch = vi.fn();
+
+      // Already decided with untrusted response_url -> still 409, no fetch
+      state.approvalsSelect.mockReturnValueOnce(
+        mockSelectChain({
+          data: {
+            id: FAKE_APPROVAL_ID,
+            status: "approved",
+            decided_by: "priya",
+            decided_at: CREATED_AT,
+            created_at: CREATED_AT,
+            events: { project: "acme" },
+          },
+          error: null,
+        }),
+      );
+      const untrustedRes = await handleSlackAction(
+        makeSignedRequest(
+          makeSlackBody(
+            makeBlockActionPayload({
+              response_url: "https://evil.example.com/steal",
+              message: SAMPLE_MESSAGE,
+            }),
+          ),
+        ),
+        { now: () => WITHIN_WINDOW_MS, fetch: mockFetch as unknown as typeof fetch },
+      );
+      expect(untrustedRes.status).toBe(409);
+
+      // Invalid UUID -> 400, no fetch
+      const invalidIdRes = await handleSlackAction(
+        makeSignedRequest(
+          makeSlackBody(
+            makeBlockActionPayload({
+              actions: [{ action_id: "approve", value: "not-a-uuid" }],
+              response_url: VALID_RESPONSE_URL,
+              message: SAMPLE_MESSAGE,
+            }),
+          ),
+        ),
+        { now: () => WITHIN_WINDOW_MS, fetch: mockFetch as unknown as typeof fetch },
+      );
+      expect(invalidIdRes.status).toBe(400);
+
+      // Missing / cross-project (404) -> no fetch
+      state.approvalsSelect.mockReturnValueOnce(mockSelectChain({ data: null, error: null }));
+      const notFoundRes = await handleSlackAction(
+        makeSignedRequest(
+          makeSlackBody(
+            makeBlockActionPayload({ response_url: VALID_RESPONSE_URL, message: SAMPLE_MESSAGE }),
+          ),
+        ),
+        { now: () => WITHIN_WINDOW_MS, fetch: mockFetch as unknown as typeof fetch },
+      );
+      expect(notFoundRes.status).toBe(404);
+      expect(mockFetch).not.toHaveBeenCalled();
 
       errSpy.mockRestore();
     });
