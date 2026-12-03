@@ -25,7 +25,11 @@ vi.mock("@/lib/supabase", () => ({
 }));
 
 import { POST } from "@/app/api/slack/actions/route";
-import { handleSlackAction, validateSlackResponseUrl } from "@/lib/slack-actions";
+import {
+  handleSlackAction,
+  SLACK_REPLACEMENT_TIMEOUT_MS,
+  validateSlackResponseUrl,
+} from "@/lib/slack-actions";
 
 const SIGNING_SECRET = "synthetic-slack-signing-secret-123";
 const FAKE_APPROVAL_ID = "00000000-0000-0000-0000-000000000000";
@@ -754,6 +758,9 @@ describe("POST /api/slack/actions", () => {
       const [calledUrl, init] = mockFetch.mock.calls[0];
       expect(calledUrl).toBe(VALID_RESPONSE_URL);
       expect(init.method).toBe("POST");
+      expect(init.redirect).toBe("error");
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      expect(init.signal.aborted).toBe(false);
 
       const body = JSON.parse(init.body as string);
       expect(body.replace_original).toBe(true);
@@ -898,6 +905,84 @@ describe("POST /api/slack/actions", () => {
       );
       expect(res2.status).toBe(200);
       expect(await res2.json()).toEqual({ ok: true });
+
+      errSpy.mockRestore();
+    });
+
+    it("aborts stalled Slack replacement at timeout and still returns { ok: true }", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(WITHIN_WINDOW_MS);
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      stubPendingDecision("approved", "priya");
+
+      let capturedSignal: AbortSignal | undefined;
+      const hangingFetch = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      });
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({ response_url: VALID_RESPONSE_URL, message: SAMPLE_MESSAGE }),
+        ),
+      );
+      const pendingRes = handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: hangingFetch as unknown as typeof fetch,
+      });
+
+      await vi.advanceTimersByTimeAsync(SLACK_REPLACEMENT_TIMEOUT_MS);
+      const res = await pendingRes;
+
+      expect(hangingFetch).toHaveBeenCalledOnce();
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(state.approvalsUpdate).toHaveBeenCalledTimes(1);
+      expect(errSpy).toHaveBeenCalledWith(
+        "[api/slack/actions] Slack message update failed:",
+        expect.stringContaining("timed out"),
+      );
+
+      errSpy.mockRestore();
+    });
+
+    it("rejects redirects with redirect: 'error' and still returns { ok: true }", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      stubPendingDecision("approved", "priya");
+
+      const redirectFetch = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.redirect === "error") {
+          return Promise.reject(new TypeError("unexpected redirect"));
+        }
+        return Promise.resolve(new Response(null, { status: 200 }));
+      });
+
+      const req = makeSignedRequest(
+        makeSlackBody(
+          makeBlockActionPayload({ response_url: VALID_RESPONSE_URL, message: SAMPLE_MESSAGE }),
+        ),
+      );
+      const res = await handleSlackAction(req, {
+        now: () => WITHIN_WINDOW_MS,
+        fetch: redirectFetch as unknown as typeof fetch,
+      });
+
+      expect(redirectFetch).toHaveBeenCalledOnce();
+      expect(redirectFetch.mock.calls[0][1]?.redirect).toBe("error");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(state.approvalsUpdate).toHaveBeenCalledTimes(1);
+      expect(errSpy).toHaveBeenCalledWith(
+        "[api/slack/actions] Slack message update failed:",
+        "unexpected redirect",
+      );
 
       errSpy.mockRestore();
     });

@@ -16,6 +16,7 @@ import {
 import { clean, MAX_SHORT } from "@/lib/events";
 
 export const SLACK_REPLAY_WINDOW_SECONDS = 5 * 60;
+export const SLACK_REPLACEMENT_TIMEOUT_MS = 5000;
 const ALLOWED_RESPONSE_HOSTS = ["hooks.slack.com", "hooks.slack-gov.com"] as const;
 
 export type SlackDecisionAction = ApprovalAction;
@@ -175,11 +176,18 @@ async function postSlackReplacement(
     return;
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error("Slack message replacement timed out"));
+  }, SLACK_REPLACEMENT_TIMEOUT_MS);
+
   try {
     const slackRes = await fetchFn(validResponseUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json; charset=utf-8" },
       body: JSON.stringify(payload),
+      redirect: "error",
+      signal: controller.signal,
     });
     if (!slackRes.ok) {
       console.error(`[api/slack/actions] Slack message update failed: HTTP ${slackRes.status}`);
@@ -190,6 +198,8 @@ async function postSlackReplacement(
         ? updateErr.message.replace(/https?:\/\/\S+/gi, "[redacted-url]")
         : "unknown error";
     console.error("[api/slack/actions] Slack message update failed:", msg);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

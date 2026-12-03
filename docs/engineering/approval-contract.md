@@ -70,7 +70,7 @@ Block Kit message to `SLACK_CHANNEL_ID`:
 1. Verify `X-Slack-Signature` with `SLACK_SIGNING_SECRET` (v0 HMAC SHA-256); reject if timestamp older than 5 minutes. `401` on failure.
 2. Read `actions[0].action_id` and `value` (approval id), and `user.name` or `user.id`.
 3. Update only if still `pending`: `status = approved|denied`, `decided_by`, `decided_at = now()`.
-4. Respond `200` within 3 seconds. Optionally update the message (SLK-4).
+4. Respond `200` within 3 seconds and replace the Slack message via `response_url` (SLK-4). Message replacement runs only on Slack button interactions; decisions made from the dashboard do not immediately update the original Slack card.
 
 ## 5. Hook behaviour (CLI-ASK)
 
