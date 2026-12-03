@@ -1,6 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { renderToStaticMarkup } from "react-dom/server";
+
+const navState = vi.hoisted(() => ({
+  cookieToken: undefined as string | undefined,
+  redirect: vi.fn((url: string) => {
+    throw new Error(`NEXT_REDIRECT:${url}`);
+  }),
+}));
+
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) =>
+      name === "agentgate_session" && navState.cookieToken
+        ? { value: navState.cookieToken }
+        : undefined,
+  }),
+}));
+
+vi.mock("next/navigation", () => ({
+  redirect: (url: string) => navState.redirect(url),
+}));
+
 import {
   createSession,
   DEFAULT_DASHBOARD_PATH,
@@ -12,6 +33,7 @@ import {
 import { config as middlewareConfig, middleware } from "@/middleware";
 import { POST as loginPost } from "@/app/api/auth/login/route";
 import { POST as logoutPost } from "@/app/api/auth/logout/route";
+import LoginPage from "@/app/login/page";
 import { LoginForm } from "@/components/dashboard/LoginForm";
 import { LogoutButton } from "@/components/dashboard/LogoutButton";
 
@@ -26,7 +48,18 @@ function loginReq(body: unknown) {
   });
 }
 
+function formLoginReq(fields: Record<string, string> | string) {
+  const body = typeof fields === "string" ? fields : new URLSearchParams(fields).toString();
+  return new Request("http://localhost/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body,
+  });
+}
+
 beforeEach(() => {
+  navState.cookieToken = undefined;
+  navState.redirect.mockClear();
   vi.stubEnv("DASHBOARD_PASSWORD", TEST_PASSWORD);
   vi.stubEnv("DASHBOARD_SESSION_SECRET", TEST_SECRET);
 });
@@ -225,6 +258,71 @@ describe("POST /api/auth/login & POST /api/auth/logout", () => {
     expect(setCookie.toLowerCase()).toContain("samesite=lax");
     expect(setCookie).toContain("Path=/");
   });
+
+  it("redirects 303 and sets HTTP-only cookie on valid URL-encoded form submission", async () => {
+    const res = await loginPost(
+      formLoginReq({ password: TEST_PASSWORD, next: "/dashboard/events/123?demo=1" }),
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("location")).toBe("http://localhost/dashboard/events/123?demo=1");
+
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain(`${SESSION_COOKIE_NAME}=`);
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie.toLowerCase()).toContain("samesite=lax");
+    expect(setCookie).toContain("Path=/");
+    expect(setCookie).toContain(`Max-Age=${SESSION_MAX_AGE_SECONDS}`);
+
+    const token = res.cookies.get(SESSION_COOKIE_NAME)?.value;
+    await expect(verifySession(token)).resolves.toBe(true);
+  });
+
+  it("sanitizes unsafe next values on URL-encoded form submission", async () => {
+    for (const unsafeNext of ["https://evil.com", "//evil.com", "/\\evil.com"]) {
+      const res = await loginPost(formLoginReq({ password: TEST_PASSWORD, next: unsafeNext }));
+      expect(res.status).toBe(303);
+      expect(res.headers.get("location")).toBe("http://localhost/dashboard");
+    }
+  });
+
+  it("redirects 303 to /login?error=1 without cookie on wrong password in form submission", async () => {
+    const res = await loginPost(formLoginReq({ password: "wrong-password", next: "/dashboard" }));
+    expect(res.status).toBe(303);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("location")).toBe("http://localhost/login?error=1");
+    expect(res.headers.get("location")).not.toContain("wrong-password");
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("rejects invalid or empty URL-encoded form bodies safely with 303 to /login?error=1", async () => {
+    for (const badForm of [
+      "",
+      "foo=bar",
+      "password=",
+      formLoginReq({ password: "" }),
+      new Request("http://localhost/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+      }),
+    ]) {
+      const req = typeof badForm === "string" ? formLoginReq(badForm) : badForm;
+      const res = await loginPost(req);
+      expect(res.status).toBe(303);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("location")).toBe("http://localhost/login?error=1");
+      expect(res.headers.get("set-cookie")).toBeNull();
+    }
+  });
+
+  it("rejects oversized URL-encoded bodies safely with 303 to /login?error=1", async () => {
+    const oversized = new URLSearchParams({ password: "x".repeat(4 * 1024 + 1) }).toString();
+    const res = await loginPost(formLoginReq(oversized));
+    expect(res.status).toBe(303);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("location")).toBe("http://localhost/login?error=1");
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
 });
 
 describe("dashboard middleware", () => {
@@ -281,10 +379,27 @@ describe("dashboard middleware", () => {
 });
 
 describe("login and logout UI components", () => {
-  it("renders LoginForm password input and submit control without exposing secrets", () => {
+  it("renders LoginForm with native POST fallback, hidden next input, and no exposed secrets", () => {
     const html = renderToStaticMarkup(<LoginForm nextPath="/dashboard/events/123" />);
+    expect(html).toContain('method="post"');
+    expect(html).toContain('action="/api/auth/login"');
+    expect(html).toContain('type="hidden"');
+    expect(html).toContain('name="next"');
+    expect(html).toContain('value="/dashboard/events/123"');
     expect(html).toContain('type="password"');
     expect(html).toContain("Unlock dashboard");
+    expect(html).not.toContain(TEST_PASSWORD);
+    expect(html).not.toContain(TEST_SECRET);
+  });
+
+  it("displays a generic error message on /login?error=1 without exposing submitted data", async () => {
+    const element = await LoginPage({
+      searchParams: Promise.resolve({ error: "1", next: "/dashboard/events/123" }),
+    });
+    const html = renderToStaticMarkup(element);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Invalid password or unable to sign in.");
+    expect(html).toContain('value="/dashboard/events/123"');
     expect(html).not.toContain(TEST_PASSWORD);
     expect(html).not.toContain(TEST_SECRET);
   });

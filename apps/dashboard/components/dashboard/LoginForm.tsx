@@ -8,9 +8,15 @@ function safeRedirectTarget(raw: unknown, fallback: string): string {
 }
 
 /** DSH-7: password sign-in form for the protected dashboard routes. */
-export function LoginForm({ nextPath = "/dashboard" }: { nextPath?: string }) {
+export function LoginForm({
+  nextPath = "/dashboard",
+  initialError = null,
+}: {
+  nextPath?: string;
+  initialError?: string | null;
+}) {
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
   const [submitting, setSubmitting] = useState(false);
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
@@ -47,9 +53,12 @@ export function LoginForm({ nextPath = "/dashboard" }: { nextPath?: string }) {
 
   return (
     <form
+      method="post"
+      action="/api/auth/login"
       onSubmit={handleSubmit}
       className="flex flex-col gap-5 border border-line bg-surface p-6 sm:p-8"
     >
+      <input type="hidden" name="next" value={nextPath} />
       <div className="flex flex-col gap-2">
         <p className="ag-label">AgentGate · Access</p>
         <h1 className="font-display text-3xl font-semibold tracking-tightest">Dashboard sign in</h1>

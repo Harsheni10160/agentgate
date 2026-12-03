@@ -12,10 +12,11 @@ export const dynamic = "force-dynamic";
 export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: Promise<{ next?: string }>;
+  searchParams: Promise<{ next?: string; error?: string }>;
 }) {
-  const { next } = await searchParams;
+  const { next, error } = await searchParams;
   const nextPath = sanitizeNextPath(next);
+  const initialError = error === "1" ? "Invalid password or unable to sign in." : null;
   const token = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
   if (await verifySession(token)) {
     redirect(nextPath);
@@ -29,7 +30,7 @@ export default async function LoginPage({
           ← AgentGate
         </Link>
       </nav>
-      <LoginForm nextPath={nextPath} />
+      <LoginForm nextPath={nextPath} initialError={initialError} />
     </main>
   );
 }

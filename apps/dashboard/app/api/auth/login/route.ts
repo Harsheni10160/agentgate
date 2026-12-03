@@ -62,73 +62,91 @@ async function readBoundedText(
   return { ok: true, text: Buffer.concat(chunks, totalBytes).toString("utf8") };
 }
 
-/** DSH-7: verify dashboard password and issue an HTTP-only HMAC-signed session cookie. */
-export async function POST(req: Request) {
-  const expectedPassword = process.env.DASHBOARD_PASSWORD;
-  const sessionSecret = process.env.DASHBOARD_SESSION_SECRET;
-  if (!expectedPassword || !sessionSecret || sessionSecret.trim().length === 0) {
-    return NextResponse.json(
-      { error: "Dashboard authentication is not configured." },
-      { status: 503, headers: NO_STORE_HEADERS },
-    );
+function failResponse(req: Request, isForm: boolean, status: number, message: string) {
+  if (isForm) {
+    return NextResponse.redirect(new URL("/login?error=1", req.url), {
+      status: 303,
+      headers: NO_STORE_HEADERS,
+    });
   }
+  return NextResponse.json({ error: message }, { status, headers: NO_STORE_HEADERS });
+}
 
-  const bodyRead = await readBoundedText(req, MAX_LOGIN_BODY_BYTES);
-  if (!bodyRead.ok) {
-    return NextResponse.json(
-      {
-        error: bodyRead.status === 413 ? "Request body too large." : "Invalid request.",
-      },
-      { status: bodyRead.status, headers: NO_STORE_HEADERS },
-    );
+function parseLoginCredentials(
+  rawText: string,
+  isForm: boolean,
+): { ok: true; password: string; next: unknown } | { ok: false; message: string } {
+  if (isForm) {
+    const params = new URLSearchParams(rawText);
+    const password = params.get("password");
+    if (!password) {
+      return { ok: false, message: "Password is required." };
+    }
+    return { ok: true, password, next: params.get("next") };
   }
 
   let body: unknown;
   try {
-    body = JSON.parse(bodyRead.text);
+    body = JSON.parse(rawText);
   } catch {
-    return NextResponse.json(
-      { error: "Invalid request." },
-      { status: 400, headers: NO_STORE_HEADERS },
-    );
+    return { ok: false, message: "Invalid request." };
   }
 
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    return NextResponse.json(
-      { error: "Invalid request." },
-      { status: 400, headers: NO_STORE_HEADERS },
-    );
+    return { ok: false, message: "Invalid request." };
   }
 
   const record = body as Record<string, unknown>;
   if (typeof record.password !== "string" || record.password.length === 0) {
-    return NextResponse.json(
-      { error: "Password is required." },
-      { status: 400, headers: NO_STORE_HEADERS },
+    return { ok: false, message: "Password is required." };
+  }
+
+  return { ok: true, password: record.password, next: record.next };
+}
+
+/** DSH-7: verify dashboard password and issue an HTTP-only HMAC-signed session cookie. */
+export async function POST(req: Request) {
+  const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+  const isForm = contentType.includes("application/x-www-form-urlencoded");
+
+  const expectedPassword = process.env.DASHBOARD_PASSWORD;
+  const sessionSecret = process.env.DASHBOARD_SESSION_SECRET;
+  if (!expectedPassword || !sessionSecret || sessionSecret.trim().length === 0) {
+    return failResponse(req, isForm, 503, "Dashboard authentication is not configured.");
+  }
+
+  const bodyRead = await readBoundedText(req, MAX_LOGIN_BODY_BYTES);
+  if (!bodyRead.ok) {
+    return failResponse(
+      req,
+      isForm,
+      bodyRead.status,
+      bodyRead.status === 413 ? "Request body too large." : "Invalid request.",
     );
   }
 
-  if (!passwordMatches(record.password, expectedPassword)) {
-    return NextResponse.json(
-      { error: "Invalid password." },
-      { status: 401, headers: NO_STORE_HEADERS },
-    );
+  const parsed = parseLoginCredentials(bodyRead.text, isForm);
+  if (!parsed.ok) {
+    return failResponse(req, isForm, 400, parsed.message);
+  }
+
+  if (!passwordMatches(parsed.password, expectedPassword)) {
+    return failResponse(req, isForm, 401, "Invalid password.");
   }
 
   try {
-    const redirectTo = sanitizeNextPath(record.next);
+    const redirectTo = sanitizeNextPath(parsed.next);
     const token = await createSession();
-    const res = NextResponse.json(
-      { ok: true, redirectTo },
-      { status: 200, headers: NO_STORE_HEADERS },
-    );
+    const res = isForm
+      ? NextResponse.redirect(new URL(redirectTo, req.url), {
+          status: 303,
+          headers: NO_STORE_HEADERS,
+        })
+      : NextResponse.json({ ok: true, redirectTo }, { status: 200, headers: NO_STORE_HEADERS });
     res.cookies.set(SESSION_COOKIE_NAME, token, getSessionCookieOptions());
     return res;
   } catch (e) {
     console.error("[api/auth/login] session creation failed:", e instanceof Error ? e.message : e);
-    return NextResponse.json(
-      { error: "Failed to create session." },
-      { status: 500, headers: NO_STORE_HEADERS },
-    );
+    return failResponse(req, isForm, 500, "Failed to create session.");
   }
 }
